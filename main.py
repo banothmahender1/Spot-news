@@ -16,7 +16,7 @@ Every run:
 Settings come from environment variables (GitHub Secrets / Variables).
 """
 
-import os, re, json, html, glob, random, asyncio, hashlib, subprocess, sys
+import os, re, json, html, glob, random, asyncio, hashlib, subprocess, sys, time
 from datetime import datetime, timezone, timedelta
 
 import requests
@@ -145,16 +145,40 @@ def write_script(stories):
     if not GEMINI_KEY:
         sys.exit("GEMINI_API_KEY is missing. Add it in GitHub > Settings > Secrets > Actions.")
     data = [{"id": s["id"], "headline": s["title"], "details": s["snippet"]} for s in stories]
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}")
     body = {"contents": [{"parts": [{"text": PROMPT.format(channel=CHANNEL_NAME,
                                      stories=json.dumps(data, ensure_ascii=False, indent=1))}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4}}
-    r = requests.post(url, json=body, timeout=120)
-    if r.status_code != 200:
-        sys.exit(f"Gemini error {r.status_code}: {r.text[:500]}")
-    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(text)
+    # try the chosen model first, then free backups; retry slow/busy replies
+    models = []
+    for m in [GEMINI_MODEL, "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]:
+        if m and m not in models:
+            models.append(m)
+    last = ""
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(2):
+            try:
+                print(f"asking Gemini ({model}), try {attempt + 1} ...")
+                r = requests.post(url, json=body, timeout=300,
+                                  headers={"x-goog-api-key": GEMINI_KEY})
+            except requests.exceptions.RequestException as e:
+                last = f"{model}: {type(e).__name__}"; print("  no reply:", last)
+                time.sleep(10); continue
+            if r.status_code == 200:
+                try:
+                    parts = r.json()["candidates"][0]["content"]["parts"]
+                    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                    text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
+                    return json.loads(text)
+                except Exception as e:
+                    last = f"{model}: bad reply ({e})"; print("  ", last); continue
+            last = f"{model}: HTTP {r.status_code} {r.text[:300]}"; print("  ", last)
+            if r.status_code in (400, 401, 403):
+                if "API key" in r.text or r.status_code in (401, 403):
+                    sys.exit("Gemini rejected the API key. Check the GEMINI_API_KEY secret.")
+                break                       # model not available: try the next one
+            time.sleep(20)                  # busy (429/500/503): wait and retry
+    sys.exit("Gemini did not answer. Last problem: " + last)
 
 
 # ---------------- 3. voice ----------------
