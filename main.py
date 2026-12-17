@@ -88,9 +88,17 @@ def load_posted():
     except Exception:
         return []
 
+def words(t):
+    return {w for w in norm_title(t).split() if len(w) > 2}
+
+def similar(a, b):
+    if not a or not b:
+        return 0.0
+    return len(a & b) / min(len(a), len(b))
+
 def fetch_stories(posted):
     import feedparser
-    seen, stories = set(posted), {}
+    seen, items = set(posted), []
     for url in FEEDS + EXTRA_FEEDS:
         try:
             feed = feedparser.parse(url)
@@ -104,21 +112,41 @@ def fetch_stories(posted):
             if sid in seen:
                 continue
             desc = e.get("summary", "")
-            n_sources = max(desc.count("<li>"), 1)       # Google News groups related coverage
             snippet = re.sub("<[^>]+>", " ", html.unescape(desc))
             snippet = re.sub(r"\s+", " ", snippet).strip()[:600]
-            src = (e.get("source") or {}).get("title", "") if isinstance(e.get("source"), dict) else ""
-            if sid in stories:
-                stories[sid]["appearances"] += 1
-                stories[sid]["sources"] = max(stories[sid]["sources"], n_sources)
-            else:
-                stories[sid] = dict(id=sid, title=re.sub(r"\s+-\s+[^-]+$", "", title),
-                                    snippet=snippet, publisher=src, sources=n_sources,
-                                    appearances=1)
-    ranked = sorted(stories.values(), key=lambda s: (s["sources"] + s["appearances"]), reverse=True)
-    good = [s for s in ranked if s["sources"] >= MIN_SOURCES]
-    print(f"found {len(stories)} new stories, {len(good)} with >= {MIN_SOURCES} sources")
-    return good[:MAX_STORIES]
+            src = e.get("source")
+            pub = (src.get("title", "") if hasattr(src, "get") else "") or \
+                  (title.rsplit(" - ", 1)[1].strip() if " - " in title else "")
+            items.append(dict(id=sid, title=re.sub(r"\s+-\s+[^-]+$", "", title), snippet=snippet,
+                              publisher=pub, words=words(title),
+                              grouped=max(desc.count("<li>"), 1)))
+
+    # group the same story told by different outlets (similar headline words)
+    clusters = []
+    for it in items:
+        for c in clusters:
+            if it["id"] == c["id"] or similar(it["words"], c["words"]) >= 0.5:
+                c["publishers"].add(it["publisher"] or it["id"]); c["ids"].add(it["id"])
+                c["grouped"] = max(c["grouped"], it["grouped"]); c["count"] += 1
+                break
+        else:
+            clusters.append(dict(it, publishers={it["publisher"] or it["id"]}, ids={it["id"]}, count=1))
+    for c in clusters:
+        c["sources"] = max(len(c["publishers"]), c["grouped"])
+    ranked = sorted(clusters, key=lambda c: (c["sources"], c["count"]), reverse=True)
+
+    verified = [c for c in ranked if c["sources"] >= MIN_SOURCES]
+    picked = verified[:MAX_STORIES]
+    if len(picked) < 3:      # not enough double-reported stories: top up with the leading stories
+        extra = [c for c in ranked if c not in picked][:max(0, min(MAX_STORIES, 4) - len(picked))]
+        picked += extra
+        print(f"only {len(verified)} stories had {MIN_SOURCES}+ outlets; added {len(extra)} top single-outlet stories")
+    print(f"found {len(items)} new headlines -> {len(clusters)} stories, {len(verified)} with {MIN_SOURCES}+ outlets")
+    for c in picked:
+        print(f"  [{c['sources']} outlet(s)] {c['title'][:80]}")
+    for c in picked:          # remember every headline of the story so it never repeats
+        c["all_ids"] = sorted(c["ids"])
+    return picked
 
 
 # ---------------- 2. script with Gemini ----------------
@@ -438,7 +466,7 @@ def main():
     youtube_upload(final, title, desc)
 
     # remember what was used (only after a successful video)
-    used = {s["id"] for s in stories}
+    used = {i for s in stories for i in s.get("all_ids", [s["id"]])}
     json.dump((posted + sorted(used))[-2000:], open(POSTED_FILE, "w", encoding="utf-8"))
 
 
