@@ -234,6 +234,16 @@ def anchor_image():
         for p in (os.path.join(ROOT, name), os.path.join(ROOT, "assets", name)):
             if os.path.exists(p):
                 return Image.open(p)
+    # otherwise use any photo in the main folder, whatever its name
+    for ext in ("png", "PNG", "jpg", "JPG", "jpeg", "JPEG", "webp", "heic", "HEIC"):
+        hits = sorted(glob.glob(os.path.join(ROOT, f"*.{ext}")))
+        if hits:
+            print("anchor photo:", os.path.basename(hits[0]))
+            try:
+                return Image.open(hits[0])
+            except Exception as e:
+                print("cannot open anchor photo:", e)
+    print("no anchor photo found: using a channel card instead")
     return None
 
 
